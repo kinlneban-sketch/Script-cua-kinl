@@ -1,0 +1,2284 @@
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local oldGui = playerGui:FindFirstChild("KinlHub_VIP_Gui")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local SAVE_FILE = "KinlSuperLarp_Baboon_Save.json"
+
+-- "OFF" | "CHASE" | "FLEE" | "FOUR_BRANCH_TREE" | "SINGLE_BRANCH_CLIMB" | "NEAR_CLUSTER"
+local botMode = "OFF"
+local mimicPlaybackActive = false
+local autoMapDetect = true
+local maxScanMode = false -- Nút QUÉT TỐI ĐA cho map mê cung
+local currentMapType = "FLAT"
+local lastMapScan = 0
+local lastKnownPos = nil
+
+-- Khóa / Thả mục tiêu thủ công
+local manualLockedPlr = nil
+local manualLockEnabled = false
+
+local lockedTargetPlr = nil
+local targetLockUntil = 0
+local TARGET_LOCK_DURATION = 2.0
+
+local lastRoleScan = 0
+local lastJumpTime = 0
+local lastObstacleCheck = 0
+local lastUpperScan = 0
+local lastPathCompute = 0
+local lastPathTargetPos = nil
+local waypoints = {}
+local currentWpIndex = 2
+local roleCache = {}
+local lockedFlankDir = nil
+local flankLockUntil = 0
+
+local lockedEvadeDir = nil
+local evadeLockUntil = 0
+local lastFleeJumpEval = 0
+
+local cachedUpperGoal = nil
+local cachedUpperJumpNeeded = false
+local scan360Phase = 0
+local scan180GroundPhase = 0
+local scanShakePhase = 0
+
+-- Tốc độ: tắt ~30, chạy dao động > 29, đứng phía xa bứt tốc mạnh quanh 35 (+ ưu tiên vượt mục tiêu khi sao chép)
+local OFF_IDLE_SPEED = 30.0
+local MIN_ACTIVE_SPEED = 29.20
+local FAR_SPEED_BASE = 35.0
+local NEAR_DISTANCE_THRESHOLD = 14.0
+local FAR_DISTANCE_THRESHOLD = 22.0
+local speedSeedOffset = math.random() * 100
+local lastSpeedSampleTime = 0
+local currentSmoothSpeed = 30.0
+
+local branchIndex = 1
+local branchAnchorPos = nil
+local lastBranchStepTime = 0
+local detectedFourBranchCenter = nil
+local lastTreeScanTime = 0
+local singleClimbGoal = nil
+local lastSingleClimbScan = 0
+
+-- Lưu trail bước đi cho toàn bộ người chơi còn sống (bỏ qua người đã loại)
+local aliveTrails = {}
+local activeMimicPlr = nil
+local mimicTrail = {}
+local mimicIndex = 1
+local MAX_TRAIL_POINTS = 36
+
+-- Theo dõi mốc nhảy > 6 bước để hiện bảng hỏi "Cần sao chép không?" & quét 3D 2 lần theo map
+local JUMP_ASK_THRESHOLD = 6
+local targetJumpCounter = 0
+local jumpWindowStart = 0
+local lastTrackedTargetPlr = nil
+local lastTrackedTargetPos = nil
+local lastTrackedTargetVel = Vector3.zero
+local lastTrackedTargetState = nil
+
+local map3DScanPasses = 0
+local MAX_MAP_3D_PASSES = 2
+local currentRound3DScanned = false
+local nextMapTurnOffReminded = false
+local scan3DAnchorPos = nil
+local grid3DPoints = {}
+local last3DNodePickTime = 0
+local cached3DNode = nil
+
+local savedTpPoints = {}
+
+local CAUGHT_KEYWORDS = {
+	"caught", "tagged", "bitten", "infected", "jailed", "prison",
+	"eliminat", "dead", "spectat", "out", "lobby", "bị bắt", "loại"
+}
+
+local SEEKER_KEYWORDS = {
+	"seeker", "catcher", "hunter", "killer", "baboon", "tagger",
+	"it", "zombie", "bắt", "săn"
+}
+
+local HAZARD_KEYWORDS = {
+	"lava", "magma", "fire", "acid", "poison", "kill", "death", "void",
+	"dung nham", "nham thạch", "lửa", "độc", "chết"
+}
+
+local NET_KEYWORDS = {
+	"net", "lưới", "volleyball", "fence", "mesh", "bar"
+}
+
+local WATER_KEYWORDS = {
+	"water", "nước", "pool", "river", "ocean", "sea", "lake", "flood"
+}
+
+local SAHARA_KEYWORDS = {
+	"sahara", "desert", "sand", "dune", "cát", "sa mạc"
+}
+
+local BRIDGE_KEYWORDS = {
+	"bridge", "cầu", "house", "nhà", "mansion", "cabin", "plank", "walkway"
+}
+
+local FOREST_KEYWORDS = {
+	"tree", "cây", "forest", "jungle", "rừng", "leaf", "leaves", "foliage", "wood", "log", "bush", "branch", "cành", "trunk", "thân"
+}
+
+local function canUseFileIO()
+	return typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
+end
+
+local function saveConfigData()
+	if not canUseFileIO() then return end
+	pcall(function()
+		local payload = HttpService:JSONEncode({
+			autoMapDetect = autoMapDetect,
+			maxScanMode = maxScanMode,
+			tpPoints = savedTpPoints
+		})
+		writefile(SAVE_FILE, payload)
+	end)
+end
+
+local function loadConfigData()
+	if not canUseFileIO() then return false end
+	local exists = false
+	pcall(function() exists = isfile(SAVE_FILE) end)
+	if not exists then return false end
+	local ok, decoded = pcall(function()
+		local raw = readfile(SAVE_FILE)
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok and type(decoded) == "table" then
+		if type(decoded.autoMapDetect) == "boolean" then autoMapDetect = decoded.autoMapDetect end
+		if type(decoded.maxScanMode) == "boolean" then maxScanMode = decoded.maxScanMode end
+		if type(decoded.tpPoints) == "table" then savedTpPoints = decoded.tpPoints end
+		return true
+	end
+	return false
+end
+
+local restoredConfig = loadConfigData()
+
+local function getRoot(char)
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid(char)
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function hasKeyword(text, list)
+	if type(text) ~= "string" then return false end
+	local lower = string.lower(text)
+	for _, kw in ipairs(list) do
+		if string.find(lower, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function rotateFlatVec(vec, rad)
+	local c, s = math.cos(rad), math.sin(rad)
+	return Vector3.new(vec.X * c - vec.Z * s, 0, vec.X * s + vec.Z * c).Unit
+end
+
+local function clearActiveMimic()
+	mimicPlaybackActive = false
+	activeMimicPlr = nil
+	mimicTrail = {}
+	mimicIndex = 1
+end
+
+local function resetMotionState(keepTarget, keepMimic)
+	waypoints = {}
+	lastPathTargetPos = nil
+	lockedFlankDir = nil
+	lockedEvadeDir = nil
+	cachedUpperGoal = nil
+	cachedUpperJumpNeeded = false
+	detectedFourBranchCenter = nil
+	singleClimbGoal = nil
+	cached3DNode = nil
+	if not keepTarget and not manualLockEnabled then
+		lockedTargetPlr = nil
+		targetLockUntil = 0
+	end
+	branchAnchorPos = nil
+	branchIndex = 1
+	if not keepMimic then
+		clearActiveMimic()
+	end
+end
+
+local function applyOrganicSpeed(myHum, dist, now, targetSpeedHint)
+	if not myHum then return end
+	if (now - lastSpeedSampleTime) >= 0.11 then
+		lastSpeedSampleTime = now
+
+		local wave1 = math.sin(now * 4.4 + speedSeedOffset) * 0.42
+		local wave2 = math.cos(now * 8.5 + speedSeedOffset * 1.9) * 0.22
+		local microJitter = (math.random() - 0.5) * 0.34
+
+		local effectiveDist = dist
+		if mimicPlaybackActive and (not effectiveDist or effectiveDist < FAR_DISTANCE_THRESHOLD) then
+			effectiveDist = FAR_DISTANCE_THRESHOLD + 2.0
+		end
+
+		if effectiveDist and effectiveDist >= FAR_DISTANCE_THRESHOLD then
+			local baseFar = FAR_SPEED_BASE
+			if targetSpeedHint and targetSpeedHint > 0 then
+				baseFar = math.max(FAR_SPEED_BASE, targetSpeedHint + 4.5)
+			end
+			local farWave = math.sin(now * 5.2 + speedSeedOffset) * 0.45 + ((math.random() - 0.5) * 0.40)
+			currentSmoothSpeed = math.clamp(baseFar + farWave, 34.35, 46.0)
+			myHum.WalkSpeed = currentSmoothSpeed
+			return
+		end
+
+		local proximityBoost = 0
+		if effectiveDist then
+			if effectiveDist <= NEAR_DISTANCE_THRESHOLD then
+				proximityBoost = 0.85 + (math.random() * 0.48)
+			else
+				proximityBoost = 0.50 + (math.random() * 0.38)
+			end
+		else
+			proximityBoost = 0.60 + (math.random() * 0.35)
+		end
+
+		local minFloor = MIN_ACTIVE_SPEED
+		if targetSpeedHint and targetSpeedHint > minFloor then
+			minFloor = math.clamp(targetSpeedHint + 2.0, MIN_ACTIVE_SPEED, 38.0)
+		end
+
+		local rawSpeed = minFloor + proximityBoost + wave1 + wave2 + microJitter
+		if rawSpeed < minFloor then
+			rawSpeed = minFloor + (math.random() * 0.38)
+		end
+		currentSmoothSpeed = math.clamp(rawSpeed, minFloor, math.max(33.5, minFloor + 2.5))
+	end
+
+	myHum.WalkSpeed = currentSmoothSpeed
+end
+
+local function applyIdleSpeed30(myHum, now)
+	if not myHum then return end
+	if (now - lastSpeedSampleTime) >= 0.18 then
+		lastSpeedSampleTime = now
+		local gentleWave = (math.sin(now * 2.7 + speedSeedOffset) + 1) * 0.16 + (math.random() * 0.14)
+		currentSmoothSpeed = math.clamp(OFF_IDLE_SPEED + gentleWave, OFF_IDLE_SPEED, 30.55)
+	end
+	myHum.WalkSpeed = currentSmoothSpeed
+end
+
+local function forceCharacterJump(myRoot, myHum, now, cooldown)
+	if not myRoot or not myHum then return false end
+	local minCd = cooldown or 0.36
+	if (now - lastJumpTime) < minCd then
+		return false
+	end
+
+	local state = myHum:GetState()
+	local isGrounded = (myHum.FloorMaterial ~= Enum.Material.Air)
+		or (state == Enum.HumanoidStateType.Running)
+		or (state == Enum.HumanoidStateType.RunningNoPhysics)
+		or (state == Enum.HumanoidStateType.Climbing)
+		or (state == Enum.HumanoidStateType.Landed)
+
+	if not isGrounded then
+		return false
+	end
+
+	lastJumpTime = now
+	myHum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+	myHum.Jump = true
+
+	pcall(function()
+		myHum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end)
+
+	return true
+end
+
+local function isHazardInstance(inst)
+	if not inst then return false end
+	local pName = inst.Parent and inst.Parent.Name or ""
+	if hasKeyword(inst.Name, HAZARD_KEYWORDS) or hasKeyword(pName, HAZARD_KEYWORDS) then
+		return true
+	end
+	local col = inst.Color
+	if col and col.R > 0.78 and col.G < 0.35 and col.B < 0.15 and (inst.Material == Enum.Material.Neon or inst.Material == Enum.Material.CrackedLava) then
+		return true
+	end
+	return false
+end
+
+local function isThickMazeWall(hit, rayParams, dir)
+	if not hit or not hit.Instance then return false end
+	local inst = hit.Instance
+	if not inst.CanCollide then return false end
+
+	local maxHoriz = math.max(inst.Size.X, inst.Size.Z)
+	if inst.Size.Y >= 6.5 and maxHoriz >= 5.0 then
+		return true
+	end
+
+	local behindCheck = workspace:Raycast(hit.Position + (dir * 3.5) + Vector3.new(0, 1.0, 0), dir * 4.5, rayParams)
+	if behindCheck and behindCheck.Instance and behindCheck.Instance == inst then
+		return true
+	end
+
+	return false
+end
+
+local function isBlockedByMazeWall(myChar, origin, targetPos)
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local delta = targetPos - origin
+	local flatDelta = Vector3.new(delta.X, 0, delta.Z)
+	if flatDelta.Magnitude < 2.0 then return false end
+
+	local dir = flatDelta.Unit
+	local rayLen = math.min(flatDelta.Magnitude, 36.0)
+	local midHit = workspace:Raycast(origin + Vector3.new(0, 1.4, 0), dir * rayLen, rayParams)
+	local highHit = workspace:Raycast(origin + Vector3.new(0, 3.8, 0), dir * rayLen, rayParams)
+
+	if midHit and isThickMazeWall(midHit, rayParams, dir) then
+		return true
+	end
+	if highHit and highHit.Instance and highHit.Instance.Size.Y >= 7.0 and not hasKeyword(highHit.Instance.Name, FOREST_KEYWORDS) then
+		return true
+	end
+	return false
+end
+
+local function scan180UnderGroundAndHazard(myChar, origin, rayParams, forwardDir, now)
+	scan180GroundPhase = (scan180GroundPhase + 1) % 8
+	local sweep = math.sin(now * 24.0 + scan180GroundPhase * 0.4) * 0.35
+	local baseForward = (forwardDir and forwardDir.Magnitude > 0.05) and forwardDir.Unit or Vector3.new(0, 0, -1)
+
+	local bestSafeLanding = nil
+	local bestScore = -math.huge
+	local hasGapOrDanger = false
+
+	local underFoot = workspace:Raycast(origin + Vector3.new(0, 0.5, 0), Vector3.new(0, -12.0, 0), rayParams)
+	local aheadEdge = workspace:Raycast(origin + (baseForward * 3.6) + Vector3.new(0, 1.0, 0), Vector3.new(0, -14.0, 0), rayParams)
+
+	if not underFoot or isHazardInstance(underFoot.Instance) or not aheadEdge or isHazardInstance(aheadEdge.Instance) then
+		hasGapOrDanger = true
+	end
+
+	for idx = -6, 6 do
+		local yawRad = math.rad(idx * 15) + sweep
+		local horiz = rotateFlatVec(baseForward, yawRad)
+		local downSlope = (horiz * 0.82) + Vector3.new(0, -0.57, 0)
+		local hit = workspace:Raycast(origin + Vector3.new(0, 0.6, 0), downSlope.Unit * 16.0, rayParams)
+
+		if hit and hit.Instance and hit.Instance.CanCollide and not isHazardInstance(hit.Instance) then
+			local pt = hit.Position
+			local heightRel = pt.Y - origin.Y
+			local forwardAlign = horiz:Dot(baseForward)
+			local distPt = (pt - origin).Magnitude
+			local score = (forwardAlign * 7.5) + (heightRel * 2.4) + (distPt * 0.35) - (math.abs(idx) * 0.12)
+			if score > bestScore then
+				bestScore = score
+				bestSafeLanding = pt + Vector3.new(0, 1.5, 0)
+			end
+		elseif math.abs(idx) <= 2 then
+			hasGapOrDanger = true
+		end
+	end
+
+	return bestSafeLanding, hasGapOrDanger
+end
+
+-- Quét 360° liên tục: khi bật QUÉT TỐI ĐA sẽ tăng mật độ tia quét dày đặc (24 hướng + tốc độ quét cao) để không bị khựng nhịp nào
+local function scan360Continuous(origin, rayParams, probeDist, focusDir, now)
+	local steps = maxScanMode and 24 or 16
+	local stepAngle = 360 / steps
+	local spinSpeed = maxScanMode and 620 or 310
+
+	scan360Phase = (scan360Phase + 1) % steps
+	local continuousRot = (now * spinSpeed + scan360Phase * stepAngle) % 360
+	local results = {}
+
+	for stepIdx = 0, (steps - 1) do
+		local deg = (continuousRot + stepIdx * stepAngle) % 360
+		local rad = math.rad(deg)
+		local dir = Vector3.new(math.cos(rad), 0, math.sin(rad))
+
+		local hitLow = workspace:Raycast(origin + Vector3.new(0, 0.25, 0), dir * probeDist, rayParams)
+		local hitMid = workspace:Raycast(origin + Vector3.new(0, 1.6, 0), dir * probeDist, rayParams)
+		local hitHigh = workspace:Raycast(origin + Vector3.new(0, 3.4, 0), dir * (probeDist * 1.15), rayParams)
+
+		local hit = hitMid or hitLow or hitHigh
+		local openDist = hit and hit.Distance or probeDist
+		local align = focusDir and dir:Dot(focusDir) or 0
+		local isWall = isThickMazeWall(hitLow or hitMid, rayParams, dir)
+
+		table.insert(results, {
+			deg = deg,
+			dir = dir,
+			hitLow = hitLow,
+			hitMid = hitMid,
+			hitHigh = hitHigh,
+			openDist = openDist,
+			align = align,
+			isWall = isWall
+		})
+	end
+
+	return results
+end
+
+-- Quet luoi 3D theo 2 chu ky: Lan 1 (Dau game) -> bao da quet; Lan 2 (Map sau) -> bao da quet; map ke tiep -> nhac tat/chuyen map
+local function build3DGridPass(myChar, origin)
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local cell = maxScanMode and 4.5 or 5.5
+	local radius = maxScanMode and 28 or 22
+	local maxRays = maxScanMode and 160 or 100
+	local sent = 0
+	local nodes = {}
+
+	for dx = -radius, radius, cell do
+		for dz = -radius, radius, cell do
+			sent += 1
+			if sent > maxRays then break end
+			local topHit = workspace:Raycast(Vector3.new(origin.X + dx, origin.Y + 14, origin.Z + dz), Vector3.new(0, -32, 0), rayParams)
+			if topHit and topHit.Instance and topHit.Instance.CanCollide and not isHazardInstance(topHit.Instance) and topHit.Normal.Y >= 0.5 then
+				table.insert(nodes, topHit.Position + Vector3.new(0, 1.5, 0))
+			end
+		end
+		if sent > maxRays then break end
+	end
+
+	grid3DPoints = nodes
+	currentRound3DScanned = true
+	scan3DAnchorPos = origin
+	return #nodes
+end
+
+local function updateTwoPass3DScanStatus(myChar, myRoot)
+	if scan3DAnchorPos and (myRoot.Position - scan3DAnchorPos).Magnitude > 140 then
+		currentRound3DScanned = false
+		nextMapTurnOffReminded = false
+	end
+
+	if currentRound3DScanned then
+		if map3DScanPasses >= MAX_MAP_3D_PASSES and not nextMapTurnOffReminded then
+			nextMapTurnOffReminded = true
+			return "NEXT_MAP_REMIND"
+		end
+		return "SCANNED"
+	end
+
+	if map3DScanPasses < MAX_MAP_3D_PASSES then
+		map3DScanPasses += 1
+		local tag = (map3DScanPasses == 1) and "Lần 1 (Đầu game)" or "Lần 2 (Map sau)"
+		local countPts = build3DGridPass(myChar, myRoot.Position)
+		return "JUST_SCANNED", tag, countPts
+	end
+
+	return "CAPPED"
+end
+
+local function pick3DGridAssistGoal(myRoot, desiredPos, now)
+	if #grid3DPoints == 0 then return nil end
+	if cached3DNode and (now - last3DNodePickTime) < 0.22 then
+		return cached3DNode
+	end
+	last3DNodePickTime = now
+
+	local bestPt = nil
+	local bestScore = -math.huge
+	for _, pt in ipairs(grid3DPoints) do
+		local dMe = (pt - myRoot.Position).Magnitude
+		if dMe >= 2.2 and dMe <= 32.0 then
+			local dGoal = (pt - desiredPos).Magnitude
+			local sc = -(dGoal * 1.2) - (dMe * 0.15)
+			if sc > bestScore then
+				bestScore = sc
+				bestPt = pt
+			end
+		end
+	end
+	cached3DNode = bestPt
+	return bestPt
+end
+
+local function handleHazardOrFallRecovery(myChar, myRoot, myHum, moveDir, now)
+	if not myChar or not myRoot or not myHum then return nil end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local origin = myRoot.Position
+	local flatMove = moveDir and Vector3.new(moveDir.X, 0, moveDir.Z) or Vector3.zero
+	if flatMove.Magnitude < 0.05 then
+		flatMove = Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z)
+	end
+	if flatMove.Magnitude < 0.05 then
+		flatMove = Vector3.new(0, 0, -1)
+	else
+		flatMove = flatMove.Unit
+	end
+
+	local safeLanding, dangerOrGap = scan180UnderGroundAndHazard(myChar, origin, rayParams, flatMove, now)
+	local state = myHum:GetState()
+	local isFalling = (state == Enum.HumanoidStateType.Freefall or myRoot.AssemblyLinearVelocity.Y < -7)
+
+	if dangerOrGap or isFalling then
+		forceCharacterJump(myRoot, myHum, now, 0.34)
+
+		local bestRescuePos = safeLanding
+		local bestRescueScore = -math.huge
+		local rays360 = scan360Continuous(origin, rayParams, 18, flatMove, now)
+
+		for _, r in ipairs(rays360) do
+			local probePos = origin + (r.dir * math.min(r.openDist, 11.0)) + Vector3.new(0, 12.0, 0)
+			local deckHit = workspace:Raycast(probePos, Vector3.new(0, -24.0, 0), rayParams)
+			if deckHit and deckHit.Instance and deckHit.Instance.CanCollide and not isHazardInstance(deckHit.Instance) then
+				local cand = deckHit.Position + Vector3.new(0, 1.5, 0)
+				local sc = (r.align * 8.0) + (cand.Y - origin.Y) * 1.8 - ((cand - origin).Magnitude * 0.25)
+				if sc > bestRescueScore then
+					bestRescueScore = sc
+					bestRescuePos = cand
+				end
+			end
+		end
+
+		if bestRescuePos then
+			return bestRescuePos
+		end
+	end
+
+	return nil
+end
+
+local function runActiveParkourJump(myChar, myRoot, myHum, moveDir, now)
+	if not myChar or not myRoot or not myHum then return false end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local origin = myRoot.Position
+	local flatMove = moveDir and Vector3.new(moveDir.X, 0, moveDir.Z) or Vector3.zero
+	if flatMove.Magnitude < 0.05 then
+		flatMove = Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z)
+	end
+	if flatMove.Magnitude < 0.05 then
+		flatMove = Vector3.new(0, 0, -1)
+	else
+		flatMove = flatMove.Unit
+	end
+
+	local roofClear = (workspace:Raycast(origin + Vector3.new(0, 1.5, 0), Vector3.new(0, 6.2, 0), rayParams) == nil)
+	if not roofClear then return false end
+
+	scanShakePhase = (scanShakePhase + 1) % 7
+	local shakeOffsets = {-0.45, -0.25, -0.10, 0, 0.10, 0.25, 0.45}
+	local probeDir = rotateFlatVec(flatMove, shakeOffsets[scanShakePhase + 1])
+
+	local stepObstacle = workspace:Raycast(origin + Vector3.new(0, -0.45, 0), probeDir * 5.8, rayParams)
+	local chestObstacle = workspace:Raycast(origin + Vector3.new(0, 1.55, 0), probeDir * 5.8, rayParams)
+
+	if (stepObstacle and isThickMazeWall(stepObstacle, rayParams, probeDir)) or (chestObstacle and isThickMazeWall(chestObstacle, rayParams, probeDir)) then
+		return false
+	end
+
+	local _, groundGapOrHazard = scan180UnderGroundAndHazard(myChar, origin, rayParams, probeDir, now)
+	local farLanding = workspace:Raycast(origin + (probeDir * 10.0) + Vector3.new(0, 8.0, 0), Vector3.new(0, -15.0, 0), rayParams)
+	local hasParkourJump = groundGapOrHazard and (farLanding ~= nil or currentMapType == "PARKOUR")
+
+	if stepObstacle or chestObstacle or hasParkourJump then
+		local cd = (currentMapType == "PARKOUR" or botMode == "SINGLE_BRANCH_CLIMB") and 0.34 or 0.42
+		return forceCharacterJump(myRoot, myHum, now, cd)
+	end
+
+	return false
+end
+
+local function scan360UpperModels(myChar, myRoot, targetPos, now)
+	local scanInterval = maxScanMode and 0.04 or 0.09
+	if (now - lastUpperScan) < scanInterval then
+		return cachedUpperGoal, cachedUpperJumpNeeded
+	end
+	lastUpperScan = now
+
+	local origin = myRoot.Position
+	local heightGap = targetPos and (targetPos.Y - origin.Y) or 0
+	if not targetPos or heightGap < 1.8 then
+		cachedUpperGoal = nil
+		cachedUpperJumpNeeded = false
+		return nil, false
+	end
+
+	if isBlockedByMazeWall(myChar, origin, targetPos) then
+		cachedUpperGoal = nil
+		cachedUpperJumpNeeded = false
+		return nil, false
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local toTargetFlat = Vector3.new(targetPos.X - origin.X, 0, targetPos.Z - origin.Z)
+	local toTargetDir = toTargetFlat.Magnitude > 0.2 and toTargetFlat.Unit or Vector3.new(0, 0, -1)
+
+	local bestClimbGoal = nil
+	local bestScore = -math.huge
+	local shouldJump = false
+
+	local sweepDeg = (now * (maxScanMode and 560 or 320)) % 360
+	local elevations = {0.22, 0.50, 0.82, 1.15}
+
+	for i = 0, 15 do
+		local deg = (sweepDeg + i * 22.5) % 360
+		local rad = math.rad(deg)
+		local horiz = Vector3.new(math.cos(rad), 0, math.sin(rad))
+		local alignTarget = horiz:Dot(toTargetDir)
+
+		for _, elev in ipairs(elevations) do
+			local rayDir = (horiz + Vector3.new(0, elev, 0)).Unit
+			local hit = workspace:Raycast(origin + Vector3.new(0, 1.0, 0), rayDir * 24, rayParams)
+
+			if hit and hit.Instance and hit.Instance.CanCollide and not isHazardInstance(hit.Instance) and not isThickMazeWall(hit, rayParams, horiz) then
+				local hitPos = hit.Position
+				local hitHeightGain = hitPos.Y - origin.Y
+				if hitHeightGain >= 1.5 and hitHeightGain <= math.max(20, heightGap + 8) then
+					local topSurface = workspace:Raycast(hitPos + Vector3.new(0, 9.0, 0), Vector3.new(0, -15.0, 0), rayParams)
+					if topSurface and topSurface.Instance and topSurface.Instance.CanCollide and not isHazardInstance(topSurface.Instance) then
+						local climbSurfacePt = topSurface.Position + Vector3.new(0, 1.6, 0)
+						local distToTarget = (climbSurfacePt - targetPos).Magnitude
+						local distFromMe = (climbSurfacePt - origin).Magnitude
+
+						local score = (alignTarget * 11.0) - (distToTarget * 0.45) - (math.abs(distFromMe - 7.0) * 0.25)
+						if score > bestScore then
+							bestScore = score
+							bestClimbGoal = climbSurfacePt
+							shouldJump = (distFromMe <= 10.5 and hitHeightGain >= 1.6)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	cachedUpperGoal = bestClimbGoal
+	cachedUpperJumpNeeded = shouldJump
+	return cachedUpperGoal, cachedUpperJumpNeeded
+end
+
+local function getSingleBranchClimbGoal(myChar, myRoot, myHum, targetPos, now)
+	local myPos = myRoot.Position
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local toTargetFlat = Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z)
+	local toTargetDir = toTargetFlat.Magnitude > 0.2 and toTargetFlat.Unit or Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z).Unit
+
+	local upperGoal, upperJump = scan360UpperModels(myChar, myRoot, targetPos + Vector3.new(0, 5.0, 0), now)
+	if upperGoal then
+		if upperJump then
+			forceCharacterJump(myRoot, myHum, now, 0.36)
+		end
+		singleClimbGoal = upperGoal
+		return upperGoal
+	end
+
+	local climbInterval = maxScanMode and 0.05 or 0.10
+	if (now - lastSingleClimbScan) >= climbInterval then
+		lastSingleClimbScan = now
+		local rays360 = scan360Continuous(myPos, rayParams, 16, toTargetDir, now)
+		local bestClimbPt = nil
+		local bestScore = -math.huge
+
+		for _, r in ipairs(rays360) do
+			local hitPart = r.hitHigh or r.hitMid or r.hitLow
+			if hitPart and hitPart.Instance and hitPart.Instance.CanCollide and not isHazardInstance(hitPart.Instance) and not r.isWall then
+				local inst = hitPart.Instance
+				local pName = inst.Parent and inst.Parent.Name or ""
+				local isClimbable = hasKeyword(inst.Name, FOREST_KEYWORDS)
+					or hasKeyword(pName, FOREST_KEYWORDS)
+					or inst.Material == Enum.Material.Wood
+					or inst.Material == Enum.Material.Grass
+					or inst.Size.Y >= 3.0
+
+				if isClimbable then
+					local topPt = workspace:Raycast(hitPart.Position + Vector3.new(0, 11.0, 0), Vector3.new(0, -17.0, 0), rayParams)
+					local climbTarget = topPt and (topPt.Position + Vector3.new(0, 1.6, 0)) or (hitPart.Position + Vector3.new(0, 4.2, 0))
+					local score = (r.align * 9.0) + (climbTarget.Y - myPos.Y) * 2.2 - (r.openDist * 0.3)
+					if score > bestScore then
+						bestScore = score
+						bestClimbPt = climbTarget
+					end
+				end
+			end
+		end
+
+		singleClimbGoal = bestClimbPt or targetPos
+	end
+
+	runActiveParkourJump(myChar, myRoot, myHum, (singleClimbGoal or targetPos) - myPos, now)
+	return singleClimbGoal or targetPos
+end
+
+local function detectFourBranchTreeCenter(myChar, myRoot, targetPos, now)
+	local treeInterval = maxScanMode and 0.05 or 0.10
+	if (now - lastTreeScanTime) < treeInterval and detectedFourBranchCenter then
+		return detectedFourBranchCenter
+	end
+	lastTreeScanTime = now
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local shakeAngle = math.sin(now * 22.0) * 0.22
+	local anchors = {targetPos, myRoot.Position, (targetPos + myRoot.Position) * 0.5}
+
+	for _, basePos in ipairs(anchors) do
+		local branchHitCount = 0
+		local sumCenter = Vector3.zero
+
+		for i = 0, 3 do
+			local ang = (i * math.pi * 0.5) + shakeAngle
+			local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+			local hitLow = workspace:Raycast(basePos + Vector3.new(0, 0.8, 0), dir * 18, rayParams)
+			local hitMid = workspace:Raycast(basePos + Vector3.new(0, 3.2, 0), dir * 18, rayParams)
+			local hitHigh = workspace:Raycast(basePos + Vector3.new(0, 6.2, 0), dir * 18, rayParams)
+			local h = hitHigh or hitMid or hitLow
+
+			if h and h.Instance and h.Instance.CanCollide and not isHazardInstance(h.Instance) then
+				local inst = h.Instance
+				local pName = inst.Parent and inst.Parent.Name or ""
+				local isTreePart = hasKeyword(inst.Name, FOREST_KEYWORDS)
+					or hasKeyword(pName, FOREST_KEYWORDS)
+					or inst.Material == Enum.Material.Wood
+					or inst.Material == Enum.Material.Grass
+					or (inst.Size.Y >= 4.0 and math.max(inst.Size.X, inst.Size.Z) <= 12.0)
+
+				if isTreePart then
+					branchHitCount += 1
+					sumCenter += h.Position
+				end
+			end
+		end
+
+		if branchHitCount >= 2 then
+			detectedFourBranchCenter = Vector3.new(
+				sumCenter.X / branchHitCount,
+				basePos.Y,
+				sumCenter.Z / branchHitCount
+			)
+			return detectedFourBranchCenter
+		end
+	end
+
+	detectedFourBranchCenter = targetPos
+	return detectedFourBranchCenter
+end
+
+local function getFourBranchTreeCutGoal(myChar, myRoot, myHum, targetRoot, now)
+	local targetPos = targetRoot.Position
+	local myPos = myRoot.Position
+	local distToTarget = (targetPos - myPos).Magnitude
+
+	if distToTarget <= 9.5 then
+		local tVel = targetRoot.AssemblyLinearVelocity
+		local tFlatVel = Vector3.new(tVel.X, 0, tVel.Z)
+		if tFlatVel.Magnitude > 1.5 then
+			return targetPos + (tFlatVel.Unit * 0.9)
+		end
+		return targetPos
+	end
+
+	local treeCenter = detectFourBranchTreeCenter(myChar, myRoot, targetPos, now)
+	local tVel = targetRoot.AssemblyLinearVelocity
+	local tFlatVel = Vector3.new(tVel.X, 0, tVel.Z)
+
+	local shakeBias = math.sin(now * 14.0) * 0.18
+	local fourBranchAngles = {
+		0 + shakeBias,
+		math.pi * 0.5 + shakeBias,
+		math.pi + shakeBias,
+		math.pi * 1.5 + shakeBias
+	}
+
+	local bestBranchPos = nil
+	local bestBranchIdx = branchIndex
+	local bestScore = -math.huge
+
+	local predictTargetXZ = Vector3.new(targetPos.X, 0, targetPos.Z)
+	if tFlatVel.Magnitude > 2.0 then
+		predictTargetXZ += (tFlatVel.Unit * 4.5)
+	end
+
+	local targetOffsetXZ = Vector3.new(targetPos.X - treeCenter.X, 0, targetPos.Z - treeCenter.Z)
+	local radius = math.clamp(targetOffsetXZ.Magnitude, 5.2, 11.5)
+
+	for idx, ang in ipairs(fourBranchAngles) do
+		local candidateXZ = Vector3.new(
+			treeCenter.X + math.cos(ang) * radius,
+			myPos.Y,
+			treeCenter.Z + math.sin(ang) * radius
+		)
+		local dTarget = (Vector3.new(candidateXZ.X, 0, candidateXZ.Z) - predictTargetXZ).Magnitude
+		local dMe = (Vector3.new(candidateXZ.X, 0, candidateXZ.Z) - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
+
+		local cutScore = -(dTarget * 1.35) - (dMe * 0.25)
+		if cutScore > bestScore then
+			bestScore = cutScore
+			bestBranchPos = candidateXZ
+			bestBranchIdx = idx
+		end
+	end
+
+	if (now - lastBranchStepTime) >= 0.32 then
+		branchIndex = bestBranchIdx
+		lastBranchStepTime = now
+	end
+
+	local upperGoal, upperJump = scan360UpperModels(myChar, myRoot, targetPos, now)
+	if upperGoal and (targetPos.Y - myPos.Y) > 2.2 then
+		if upperJump then
+			forceCharacterJump(myRoot, myHum, now, 0.42)
+		end
+		return upperGoal
+	end
+
+	runActiveParkourJump(myChar, myRoot, myHum, (bestBranchPos or targetPos) - myPos, now)
+	return bestBranchPos or targetPos
+end
+
+local function detectCurrentMap(myChar, myRoot, myHum, now)
+	local pos = myRoot.Position
+
+	if lastKnownPos and (pos - lastKnownPos).Magnitude > 55 then
+		clearActiveMimic()
+		resetMotionState(false, false)
+		lastMapScan = 0
+	end
+	lastKnownPos = pos
+
+	if not autoMapDetect then
+		currentMapType = "FLAT"
+		return currentMapType
+	end
+
+	if (now - lastMapScan) < 0.75 then
+		return currentMapType
+	end
+	lastMapScan = now
+
+	local humState = myHum and myHum:GetState()
+	if humState == Enum.HumanoidStateType.Swimming then
+		currentMapType = "WATER"
+		return currentMapType
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local downHit = workspace:Raycast(pos + Vector3.new(0, 1.0, 0), Vector3.new(0, -14.0, 0), rayParams)
+	local skyDownHit = workspace:Raycast(pos + Vector3.new(0, 32.0, 0), Vector3.new(0, -48.0, 0), rayParams)
+	local groundCheckHit = downHit or skyDownHit
+
+	if groundCheckHit and groundCheckHit.Instance then
+		local inst = groundCheckHit.Instance
+		local pName = inst.Parent and inst.Parent.Name or ""
+		if inst.Material == Enum.Material.Water or hasKeyword(inst.Name, WATER_KEYWORDS) or hasKeyword(pName, WATER_KEYWORDS) then
+			currentMapType = "WATER"
+			return currentMapType
+		end
+		if inst.Material == Enum.Material.Sand or hasKeyword(inst.Name, SAHARA_KEYWORDS) or hasKeyword(pName, SAHARA_KEYWORDS) then
+			currentMapType = "SAHARA"
+			return currentMapType
+		end
+		if hasKeyword(inst.Name, BRIDGE_KEYWORDS) or hasKeyword(pName, BRIDGE_KEYWORDS) then
+			currentMapType = "BRIDGE"
+			return currentMapType
+		end
+	end
+
+	local treeOrObstacleHits = 0
+	local bridgeLikeDirs = 0
+	local parkourSignals = 0
+
+	for i = 0, 11 do
+		local ang = (math.pi * 2 / 12) * i
+		local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+
+		local sideHit = workspace:Raycast(pos + Vector3.new(0, 1.2, 0), dir * 14, rayParams)
+		local highSideHit = workspace:Raycast(pos + Vector3.new(0, 6.5, 0), dir * 14, rayParams)
+		local checkHit = sideHit or highSideHit
+
+		if checkHit and checkHit.Instance then
+			local sInst = checkHit.Instance
+			local sParentName = sInst.Parent and sInst.Parent.Name or ""
+			if hasKeyword(sInst.Name, FOREST_KEYWORDS) or hasKeyword(sParentName, FOREST_KEYWORDS)
+				or sInst.Material == Enum.Material.Wood or sInst.Material == Enum.Material.Grass then
+				treeOrObstacleHits += 1
+			elseif hasKeyword(sInst.Name, BRIDGE_KEYWORDS) or hasKeyword(sParentName, BRIDGE_KEYWORDS) then
+				bridgeLikeDirs += 1
+			elseif sInst.Material == Enum.Material.Sand or hasKeyword(sInst.Name, SAHARA_KEYWORDS) then
+				currentMapType = "SAHARA"
+				return currentMapType
+			end
+		end
+
+		local probe1 = workspace:Raycast(pos + (dir * 7) + Vector3.new(0, 20, 0), Vector3.new(0, -34, 0), rayParams)
+		local probe2 = workspace:Raycast(pos + (dir * 14) + Vector3.new(0, 20, 0), Vector3.new(0, -34, 0), rayParams)
+
+		if not probe1 or not probe2 then
+			parkourSignals += 1
+		else
+			local d1 = math.abs(probe1.Position.Y - pos.Y)
+			local d2 = math.abs(probe2.Position.Y - pos.Y)
+			local stepDelta = math.abs(probe2.Position.Y - probe1.Position.Y)
+			if d1 >= 1.8 or d2 >= 1.8 or stepDelta >= 1.6 then
+				parkourSignals += 1
+			end
+		end
+	end
+
+	if bridgeLikeDirs >= 2 or (parkourSignals >= 3 and parkourSignals <= 6 and downHit and downHit.Position.Y - pos.Y < -5) then
+		currentMapType = "BRIDGE"
+	elseif treeOrObstacleHits >= 5 then
+		currentMapType = "FOREST"
+	elseif parkourSignals >= 4 then
+		currentMapType = "PARKOUR"
+	else
+		currentMapType = "FLAT"
+	end
+
+	return currentMapType
+end
+
+local function classifyPlayer(plr)
+	if not plr or plr == LocalPlayer then return "SELF" end
+	local char = plr.Character
+	if not char or not char.Parent then return "CAUGHT" end
+
+	local hum = getHumanoid(char)
+	local root = getRoot(char)
+	if not hum or not root or hum.Health <= 0 then
+		return "CAUGHT"
+	end
+
+	if plr.Team then
+		local tName = plr.Team.Name
+		if hasKeyword(tName, CAUGHT_KEYWORDS) then
+			return "CAUGHT"
+		elseif hasKeyword(tName, SEEKER_KEYWORDS) then
+			return "SEEKER"
+		end
+	end
+
+	for k, v in pairs(plr:GetAttributes()) do
+		if hasKeyword(tostring(k), CAUGHT_KEYWORDS) or hasKeyword(tostring(v), CAUGHT_KEYWORDS) then
+			return "CAUGHT"
+		end
+	end
+
+	if char then
+		for k, v in pairs(char:GetAttributes()) do
+			if hasKeyword(tostring(k), CAUGHT_KEYWORDS) or hasKeyword(tostring(v), CAUGHT_KEYWORDS) then
+				return "CAUGHT"
+			end
+		end
+		for _, child in ipairs(char:GetChildren()) do
+			if child:IsA("BoolValue") or child:IsA("StringValue") or child:IsA("IntValue") or child:IsA("NumberValue") then
+				if hasKeyword(child.Name, CAUGHT_KEYWORDS) or hasKeyword(tostring(child.Value), CAUGHT_KEYWORDS) then
+					return "CAUGHT"
+				end
+			end
+		end
+	end
+
+	return "RUNNER"
+end
+
+local function refreshRoles(now)
+	if (now - lastRoleScan) < 1.1 then return end
+	lastRoleScan = now
+
+	local nextCache = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			local role = classifyPlayer(plr)
+			nextCache[plr] = role
+			if role == "CAUGHT" then
+				aliveTrails[plr] = nil
+				if manualLockedPlr == plr then
+					manualLockedPlr = nil
+					manualLockEnabled = false
+				end
+				if lockedTargetPlr == plr then
+					lockedTargetPlr = nil
+				end
+				if activeMimicPlr == plr then
+					clearActiveMimic()
+				end
+			end
+		end
+	end
+
+	for trackedPlr, _ in pairs(aliveTrails) do
+		if trackedPlr.Parent ~= Players or nextCache[trackedPlr] == "CAUGHT" or not nextCache[trackedPlr] then
+			aliveTrails[trackedPlr] = nil
+		end
+	end
+
+	roleCache = nextCache
+end
+
+local function isValidAlivePlayer(plr)
+	if not plr or plr == LocalPlayer or plr.Parent ~= Players then
+		return false, nil
+	end
+	if roleCache[plr] == "CAUGHT" then
+		return false, nil
+	end
+	local char = plr.Character
+	if not char or not char.Parent then
+		return false, nil
+	end
+	local hum = getHumanoid(char)
+	local root = getRoot(char)
+	if not hum or not root or hum.Health <= 0 then
+		return false, nil
+	end
+	return true, root
+end
+
+local function isValidRunner(plr)
+	local ok, root = isValidAlivePlayer(plr)
+	if not ok or roleCache[plr] ~= "RUNNER" then
+		return false, nil
+	end
+	return true, root
+end
+
+local function scoreCandidateTarget(myPos, targetPos, allRoots)
+	local flatDist = Vector3.new(targetPos.X - myPos.X, 0, targetPos.Z - myPos.Z).Magnitude
+	local heightGap = math.abs(targetPos.Y - myPos.Y)
+	local verticalPenalty = (heightGap > 18) and ((heightGap - 18) * 1.4) or (heightGap * 0.25)
+
+	if botMode == "NEAR_CLUSTER" and allRoots then
+		local clusterBonus = 0
+		for _, otherRoot in ipairs(allRoots) do
+			local dOther = (otherRoot.Position - targetPos).Magnitude
+			if dOther > 0.1 and dOther <= 14.0 then
+				clusterBonus += 6.5
+			end
+		end
+		return (flatDist * 1.25) + verticalPenalty - clusterBonus
+	end
+
+	return flatDist + verticalPenalty
+end
+
+local function findTargetRoot(myRoot, now)
+	refreshRoles(now)
+	if not myRoot then return nil end
+
+	if manualLockEnabled and manualLockedPlr then
+		local okManual, manualRoot = isValidAlivePlayer(manualLockedPlr)
+		if okManual and manualRoot then
+			lockedTargetPlr = manualLockedPlr
+			return manualRoot
+		else
+			manualLockedPlr = nil
+			manualLockEnabled = false
+		end
+	end
+
+	local myPos = myRoot.Position
+	local currentValid, currentRoot = isValidRunner(lockedTargetPlr)
+	local currentDist = (currentValid and currentRoot) and (myPos - currentRoot.Position).Magnitude or math.huge
+
+	local aliveRoots = {}
+	local rawList = {}
+	for plr, _ in pairs(roleCache) do
+		local ok, root = isValidRunner(plr)
+		if ok and root then
+			table.insert(aliveRoots, root)
+			table.insert(rawList, { plr = plr, root = root, rawDist = (myPos - root.Position).Magnitude })
+		end
+	end
+
+	local candidates = {}
+	for _, item in ipairs(rawList) do
+		table.insert(candidates, {
+			plr = item.plr,
+			root = item.root,
+			rawDist = item.rawDist,
+			score = scoreCandidateTarget(myPos, item.root.Position, aliveRoots)
+		})
+	end
+
+	table.sort(candidates, function(a, b)
+		return a.score < b.score
+	end)
+
+	local bestEntry = candidates[1]
+	local limit = math.min(#candidates, 8)
+	for i = 2, limit do
+		if candidates[i].score < bestEntry.score then
+			bestEntry = candidates[i]
+		end
+	end
+
+	if currentValid and currentRoot and now < targetLockUntil then
+		if bestEntry and bestEntry.plr ~= lockedTargetPlr and bestEntry.rawDist <= 6.5 and (currentDist - bestEntry.rawDist) >= 8.0 then
+			lockedTargetPlr = bestEntry.plr
+			targetLockUntil = now + TARGET_LOCK_DURATION
+			resetMotionState(true, mimicPlaybackActive)
+			return bestEntry.root
+		end
+		return currentRoot
+	end
+
+	if bestEntry and bestEntry.root then
+		if bestEntry.plr ~= lockedTargetPlr then
+			lockedTargetPlr = bestEntry.plr
+			resetMotionState(true, mimicPlaybackActive)
+		end
+		targetLockUntil = now + TARGET_LOCK_DURATION
+		return bestEntry.root
+	end
+
+	lockedTargetPlr = nil
+	return nil
+end
+
+local function findNearestThreatRoot(myRoot, now)
+	refreshRoles(now)
+	if not myRoot then return nil, math.huge end
+
+	local myPos = myRoot.Position
+	local nearestRoot = nil
+	local nearestDist = math.huge
+
+	local seekerRoot, seekerDist = nil, math.huge
+	for plr, role in pairs(roleCache) do
+		local ok, root = isValidAlivePlayer(plr)
+		if ok and root then
+			local d = (myPos - root.Position).Magnitude
+			if role == "SEEKER" and d < seekerDist then
+				seekerDist = d
+				seekerRoot = root
+			elseif d < nearestDist then
+				nearestDist = d
+				nearestRoot = root
+			end
+		end
+	end
+
+	if seekerRoot and seekerDist <= 45 then
+		return seekerRoot, seekerDist
+	end
+	return nearestRoot, nearestDist
+end
+
+local function recordAllAliveSteps(now)
+	refreshRoles(now)
+	for plr, role in pairs(roleCache) do
+		if role ~= "CAUGHT" then
+			local ok, pRoot = isValidAlivePlayer(plr)
+			if ok and pRoot then
+				local entry = aliveTrails[plr]
+				if not entry then
+					entry = {
+						points = {},
+						lastPos = pRoot.Position,
+						lastY = pRoot.Position.Y,
+						lastTime = now
+					}
+					aliveTrails[plr] = entry
+					table.insert(entry.points, { pos = pRoot.Position, jump = false, time = now })
+				else
+					local tPos = pRoot.Position
+					local movedDist = (tPos - entry.lastPos).Magnitude
+					local jumpedUp = (tPos.Y - entry.lastY) > 1.35
+					local tHum = getHumanoid(pRoot.Parent)
+					local tState = tHum and tHum:GetState()
+					local isClimbOrJump = (tState == Enum.HumanoidStateType.Climbing or jumpedUp)
+
+					if (movedDist >= 3.2 and (now - entry.lastTime) >= 0.14) or isClimbOrJump then
+						entry.lastTime = now
+						entry.lastPos = tPos
+						entry.lastY = tPos.Y
+						table.insert(entry.points, {
+							pos = tPos,
+							jump = isClimbOrJump and true or false,
+							time = now
+						})
+						if #entry.points > MAX_TRAIL_POINTS then
+							table.remove(entry.points, 1)
+						end
+					end
+
+					while #entry.points > 0 and (now - entry.points[1].time) > 6.0 do
+						table.remove(entry.points, 1)
+					end
+				end
+			else
+				aliveTrails[plr] = nil
+			end
+		else
+			aliveTrails[plr] = nil
+		end
+	end
+end
+
+local function runMimicStepReplay(myChar, myRoot, myHum, now)
+	if not mimicPlaybackActive or #mimicTrail == 0 then
+		clearActiveMimic()
+		return false
+	end
+
+	if activeMimicPlr then
+		local okPlr, _ = isValidAlivePlayer(activeMimicPlr)
+		if not okPlr then
+			clearActiveMimic()
+			return false
+		end
+	end
+
+	if mimicIndex > #mimicTrail then
+		clearActiveMimic()
+		return false
+	end
+
+	local node = mimicTrail[mimicIndex]
+	if not node then
+		clearActiveMimic()
+		return false
+	end
+
+	local myPos = myRoot.Position
+	local delta = node.pos - myPos
+	local flatDist = Vector3.new(delta.X, 0, delta.Z).Magnitude
+	local heightDelta = node.pos.Y - myPos.Y
+
+	if heightDelta > 3.2 and not isBlockedByMazeWall(myChar, myPos, node.pos) then
+		local climbPt, needClimbJump = scan360UpperModels(myChar, myRoot, node.pos, now)
+		if climbPt then
+			if needClimbJump then
+				forceCharacterJump(myRoot, myHum, now, 0.36)
+			end
+			myHum:MoveTo(climbPt)
+			return true
+		end
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local stepDist = delta.Magnitude
+	local flatDir = flatDist > 0.1 and Vector3.new(delta.X, 0, delta.Z).Unit or Vector3.new(0, 0, -1)
+	local wallHit = workspace:Raycast(myPos + Vector3.new(0, 1.2, 0), flatDir * math.min(stepDist, 8.0), rayParams)
+
+	if stepDist > 16.0 or (wallHit and wallHit.Distance < 5.0 and math.abs(heightDelta) < 2.5) then
+		local bypass = scan360Continuous(myPos, rayParams, 12, flatDir, now)
+		local bestBypassDir = nil
+		local bestSc = -math.huge
+		for _, r in ipairs(bypass) do
+			if r.openDist >= 5.5 and not r.isWall then
+				local sc = (r.align * 7.0) + (r.openDist * 1.1)
+				if sc > bestSc then
+					bestSc = sc
+					bestBypassDir = r.dir
+				end
+			end
+		end
+		if bestBypassDir then
+			runActiveParkourJump(myChar, myRoot, myHum, bestBypassDir, now)
+			myHum:MoveTo(myPos + (bestBypassDir * 8.5))
+			return true
+		end
+	end
+
+	if node.jump then
+		forceCharacterJump(myRoot, myHum, now, 0.30)
+	end
+	runActiveParkourJump(myChar, myRoot, myHum, delta, now)
+	myHum:MoveTo(node.pos)
+
+	if flatDist <= 4.5 and math.abs(heightDelta) <= 4.2 then
+		mimicIndex += 1
+		if mimicIndex > #mimicTrail then
+			clearActiveMimic()
+			return false
+		end
+	end
+
+	return true
+end
+
+local function getHighGroundApproachGoal(myChar, myRoot, myHum, targetPos, now)
+	local heightDiff = targetPos.Y - myRoot.Position.Y
+	if heightDiff < 2.2 then
+		return nil
+	end
+
+	if isBlockedByMazeWall(myChar, myRoot.Position, targetPos) then
+		return nil
+	end
+
+	local upperGoal, upperJump = scan360UpperModels(myChar, myRoot, targetPos, now)
+	if upperGoal then
+		if upperJump then
+			forceCharacterJump(myRoot, myHum, now, 0.36)
+		end
+		return upperGoal
+	end
+
+	return nil
+end
+
+local function isNetObstacle(hit)
+	if not hit or not hit.Instance then return false end
+	local inst = hit.Instance
+	if hasKeyword(inst.Name, NET_KEYWORDS) or (inst.Parent and hasKeyword(inst.Parent.Name, NET_KEYWORDS)) then
+		return true
+	end
+	local minDim = math.min(inst.Size.X, inst.Size.Y, inst.Size.Z)
+	if inst.CanCollide and minDim <= 1.2 and inst.Size.Y >= 2.5 then
+		return true
+	end
+	return false
+end
+
+local function stabilizeCharacter(myChar, myRoot, myHum)
+	if not myChar or not myRoot or not myHum then return end
+
+	myHum.PlatformStand = false
+	myHum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+	myHum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+	myHum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+
+	local state = myHum:GetState()
+	if state == Enum.HumanoidStateType.FallingDown or state == Enum.HumanoidStateType.Ragdoll then
+		myHum:ChangeState(Enum.HumanoidStateType.Running)
+	end
+
+	local vel = myRoot.AssemblyLinearVelocity
+	if Vector3.new(vel.X, 0, vel.Z).Magnitude > 54 then
+		myRoot.AssemblyLinearVelocity = Vector3.new(vel.X * 0.5, vel.Y, vel.Z * 0.5)
+	end
+	myRoot.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function evaluateParkourAndWall(myChar, myRoot, myHum, goalPos, now)
+	if not myChar or not myRoot or not myHum then return nil, false end
+
+	local checkInterval = maxScanMode and 0.025 or 0.06
+	if (now - lastObstacleCheck) < checkInterval then
+		return (lockedFlankDir and now < flankLockUntil) and lockedFlankDir or nil, false
+	end
+	lastObstacleCheck = now
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local origin = myRoot.Position
+	local lookFlat = Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z)
+	if lookFlat.Magnitude < 0.05 then
+		lookFlat = Vector3.new(0, 0, -1)
+	else
+		lookFlat = lookFlat.Unit
+	end
+
+	local frontReach = (currentMapType == "FOREST" or botMode == "FOUR_BRANCH_TREE" or botMode == "SINGLE_BRANCH_CLIMB") and 12.0 or 10.5
+	if maxScanMode then
+		frontReach = math.max(frontReach, 14.0)
+	end
+	local frontHit = workspace:Raycast(origin + Vector3.new(0, 0.3, 0), lookFlat * frontReach, rayParams)
+	local hitNet = isNetObstacle(frontHit)
+
+	runActiveParkourJump(myChar, myRoot, myHum, goalPos - origin, now)
+
+	local lockWindow = maxScanMode and 0.14 or 0.35
+	if lockedFlankDir and now < flankLockUntil then
+		return lockedFlankDir, hitNet
+	end
+
+	local toGoal = Vector3.new(goalPos.X - origin.X, 0, goalPos.Z - origin.Z)
+	local toGoalDir = toGoal.Magnitude > 0.1 and toGoal.Unit or lookFlat
+	local hitMazeWall = isThickMazeWall(frontHit, rayParams, lookFlat)
+	local needCornerTurn = hitMazeWall or (frontHit and frontHit.Distance < (maxScanMode and 9.0 or 7.5)) or (lookFlat:Dot(toGoalDir) < 0.35 and toGoal.Magnitude > 5.0)
+
+	if needCornerTurn then
+		local probeDist = maxScanMode and 20 or 16
+		local rays = scan360Continuous(origin, rayParams, probeDist, toGoalDir, now)
+		local bestDir = nil
+		local bestScore = -math.huge
+
+		for _, r in ipairs(rays) do
+			if not r.isWall or r.openDist >= 6.5 then
+				local wallPenalty = r.isWall and -18.0 or 0
+				local bridgeBonus = 0
+				if currentMapType == "BRIDGE" then
+					bridgeBonus = (not r.hitLow) and 7.5 or -15.0
+				end
+
+				local ledgeBonus = (r.hitMid and not r.hitHigh) and 3.5 or 0
+				local goalAlign = r.align * 9.0
+				local score = (r.openDist * 1.25) + goalAlign + bridgeBonus + ledgeBonus + wallPenalty
+
+				if score > bestScore then
+					bestScore = score
+					bestDir = r.dir
+				end
+			end
+		end
+
+		if bestDir then
+			lockedFlankDir = bestDir
+			flankLockUntil = now + lockWindow
+			return bestDir, hitNet
+		end
+	end
+
+	return nil, hitNet
+end
+
+local function getSmartEscapeGoal(myChar, myRoot, myHum, threatRoot, threatDist, now)
+	local myPos = myRoot.Position
+	local tPos = threatRoot.Position
+	local tVel = threatRoot.AssemblyLinearVelocity
+	local tFlatVel = Vector3.new(tVel.X, 0, tVel.Z)
+
+	local toMeFlat = Vector3.new(myPos.X - tPos.X, 0, myPos.Z - tPos.Z)
+	local awayFlat = toMeFlat.Magnitude > 0.1 and toMeFlat.Unit or Vector3.new(myRoot.CFrame.LookVector.X, 0, myRoot.CFrame.LookVector.Z).Unit
+
+	if tFlatVel.Magnitude > 4 and toMeFlat.Magnitude > 0.1 then
+		local threatAim = tFlatVel.Unit:Dot((-toMeFlat).Unit)
+		if threatAim > 0.45 then
+			local sidestepDeg = (currentMapType == "BRIDGE") and 24 or 42
+			local sideSign = ((awayFlat.X * tFlatVel.Z - awayFlat.Z * tFlatVel.X) >= 0) and 1 or -1
+			awayFlat = rotateFlatVec(awayFlat, math.rad(sidestepDeg * sideSign))
+		end
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterDescendantsInstances = {myChar}
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local evadeInterval = maxScanMode and 0.14 or 0.34
+	local bestDir = lockedEvadeDir
+	if not bestDir or now >= evadeLockUntil then
+		local rays = scan360Continuous(myPos, rayParams, maxScanMode and 20 or 16, awayFlat, now)
+		local bestScore = -math.huge
+		bestDir = awayFlat
+
+		for _, r in ipairs(rays) do
+			local fromThreatDir = (myPos + (r.dir * 8) - tPos)
+			local distGain = fromThreatDir.Magnitude - threatDist
+			local escapeAlign = r.align * 6.5
+			local wallPenalty = r.isWall and -16.0 or 0
+
+			local highBonus = (r.hitMid and not r.hitHigh) and 7.5 or 0
+			local bridgeBonus = 0
+			if currentMapType == "BRIDGE" then
+				bridgeBonus = (not r.hitLow) and 7.5 or -15.0
+			end
+
+			local totalScore = (r.openDist * 1.35) + (distGain * 1.4) + escapeAlign + highBonus + bridgeBonus + wallPenalty
+			if totalScore > bestScore then
+				bestScore = totalScore
+				bestDir = r.dir
+			end
+		end
+
+		lockedEvadeDir = bestDir
+		evadeLockUntil = now + evadeInterval
+	end
+
+	if (now - lastFleeJumpEval) >= (maxScanMode and 0.08 or 0.14) then
+		lastFleeJumpEval = now
+		runActiveParkourJump(myChar, myRoot, myHum, bestDir, now)
+	end
+
+	return myPos + (bestDir * 16)
+end
+
+local function computePathIfNeeded(myRoot, goalPos, now)
+	local recomputeDist = maxScanMode and 8 or 12
+	local recomputeCooldown = maxScanMode and 0.35 or 0.75
+	local maxAge = maxScanMode and 0.70 or 1.5
+
+	local needCompute = (#waypoints == 0)
+		or (lastPathTargetPos == nil)
+		or ((goalPos - lastPathTargetPos).Magnitude > recomputeDist and (now - lastPathCompute) >= recomputeCooldown)
+		or ((now - lastPathCompute) >= maxAge)
+
+	if not needCompute then return end
+
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2.2,
+		AgentHeight = 5.0,
+		AgentCanJump = true,
+		AgentJumpHeight = 11.0,
+		AgentMaxSlope = 55,
+		WaypointSpacing = maxScanMode and 4.5 or 6.0
+	})
+
+	local ok = pcall(function()
+		path:ComputeAsync(myRoot.Position, goalPos)
+	end)
+
+	if ok and path.Status == Enum.PathStatus.Success then
+		waypoints = path:GetWaypoints()
+		currentWpIndex = 2
+		lastPathTargetPos = goalPos
+		lastPathCompute = now
+	else
+		waypoints = {}
+	end
+end
+
+local function getAggressiveChasePoint(myRoot, targetRoot, dist)
+	local tPos = targetRoot.Position
+	local tVel = targetRoot.AssemblyLinearVelocity
+	local flatVel = Vector3.new(tVel.X, 0, tVel.Z)
+
+	if dist <= 6.5 and myRoot then
+		local myVel = myRoot.AssemblyLinearVelocity
+		myRoot.AssemblyLinearVelocity = Vector3.new(myVel.X * 0.72, myVel.Y, myVel.Z * 0.72)
+		if flatVel.Magnitude > 1.5 then
+			return tPos + (flatVel.Unit * 0.75)
+		end
+		return tPos
+	end
+
+	if flatVel.Magnitude > 2 then
+		return tPos + (flatVel.Unit * 1.35)
+	end
+	return tPos
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "KinlHub_VIP_Gui"
+screenGui.ResetOnSpawn = false
+screenGui.DisplayOrder = 999
+screenGui.Parent = playerGui
+
+-- Bang thong bao hoi: "Nhay qua 6 buoc! Can sao chep khong?" (tong do lua gon gang)
+local askCopyFrame = Instance.new("Frame")
+askCopyFrame.Name = "AskCopyJumpBanner"
+askCopyFrame.Size = UDim2.new(0, 316, 0, 42)
+askCopyFrame.AnchorPoint = Vector2.new(0.5, 0)
+askCopyFrame.Position = UDim2.new(0.5, 0, 0.08, 0)
+askCopyFrame.BackgroundColor3 = Color3.fromRGB(34, 8, 8)
+askCopyFrame.BorderSizePixel = 2
+askCopyFrame.BorderColor3 = Color3.fromRGB(255, 75, 25)
+askCopyFrame.ZIndex = 20
+askCopyFrame.Active = true
+askCopyFrame.Draggable = true
+askCopyFrame.Visible = false
+askCopyFrame.Parent = screenGui
+
+local askCopyLabel = Instance.new("TextLabel")
+askCopyLabel.Size = UDim2.new(0.64, -6, 1, 0)
+askCopyLabel.Position = UDim2.new(0.02, 0, 0, 0)
+askCopyLabel.BackgroundTransparency = 1
+askCopyLabel.Text = "Nhảy quá 6 bước! Cần sao chép không?"
+askCopyLabel.TextColor3 = Color3.fromRGB(255, 230, 195)
+askCopyLabel.Font = Enum.Font.GothamBold
+askCopyLabel.TextSize = 9.5
+askCopyLabel.TextWrapped = true
+askCopyLabel.TextXAlignment = Enum.TextXAlignment.Left
+askCopyLabel.ZIndex = 21
+askCopyLabel.Parent = askCopyFrame
+
+local askYesBtn = Instance.new("TextButton")
+askYesBtn.Size = UDim2.new(0.17, 0, 0.72, 0)
+askYesBtn.Position = UDim2.new(0.65, 0, 0.14, 0)
+askYesBtn.BackgroundColor3 = Color3.fromRGB(220, 35, 20)
+askYesBtn.Text = "CÓ"
+askYesBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+askYesBtn.Font = Enum.Font.GothamBold
+askYesBtn.TextSize = 9.5
+askYesBtn.ZIndex = 21
+askYesBtn.Parent = askCopyFrame
+
+local askNoBtn = Instance.new("TextButton")
+askNoBtn.Size = UDim2.new(0.15, 0, 0.72, 0)
+askNoBtn.Position = UDim2.new(0.83, 0, 0.14, 0)
+askNoBtn.BackgroundColor3 = Color3.fromRGB(60, 20, 20)
+askNoBtn.Text = "KHÔNG"
+askNoBtn.TextColor3 = Color3.fromRGB(235, 210, 200)
+askNoBtn.Font = Enum.Font.GothamBold
+askNoBtn.TextSize = 8.5
+askNoBtn.ZIndex = 21
+askNoBtn.Parent = askCopyFrame
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleHubBtn"
+toggleBtn.Size = UDim2.new(0, 134, 0, 34)
+toggleBtn.Position = UDim2.new(0.03, 0, 0.25, 0)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(175, 20, 20)
+toggleBtn.Text = "KINL SUPER HUB"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 11
+toggleBtn.ZIndex = 10
+toggleBtn.Active = true
+toggleBtn.Draggable = true
+toggleBtn.Parent = screenGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainHubFrame"
+mainFrame.Size = UDim2.new(0, 298, 0, 442)
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+mainFrame.Position = UDim2.new(0.5, 0, 0.46, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+mainFrame.BorderSizePixel = 0
+mainFrame.ZIndex = 10
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Visible = true
+mainFrame.Parent = screenGui
+
+local header = Instance.new("TextLabel")
+header.Size = UDim2.new(1, 0, 0, 24)
+header.BackgroundColor3 = Color3.fromRGB(175, 20, 20)
+header.Text = "KINL SUPER HUB - BABOON & MAX SCAN"
+header.TextColor3 = Color3.fromRGB(255, 255, 255)
+header.Font = Enum.Font.GothamBold
+header.TextSize = 10
+header.ZIndex = 11
+header.Parent = mainFrame
+
+toggleBtn.MouseButton1Click:Connect(function()
+	mainFrame.Visible = not mainFrame.Visible
+end)
+
+local chaseBtn = Instance.new("TextButton")
+chaseBtn.Size = UDim2.new(0.9, 0, 0, 23)
+chaseBtn.Position = UDim2.new(0.05, 0, 0.075, 0)
+chaseBtn.BackgroundColor3 = Color3.fromRGB(50, 125, 70)
+chaseBtn.Text = "AUTO RƯỢT & BẮT: OFF"
+chaseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+chaseBtn.Font = Enum.Font.GothamBold
+chaseBtn.TextSize = 10
+chaseBtn.ZIndex = 11
+chaseBtn.Parent = mainFrame
+
+local nearClusterBtn = Instance.new("TextButton")
+nearClusterBtn.Size = UDim2.new(0.9, 0, 0, 23)
+nearClusterBtn.Position = UDim2.new(0.05, 0, 0.142, 0)
+nearClusterBtn.BackgroundColor3 = Color3.fromRGB(185, 75, 25)
+nearClusterBtn.Text = "KẺ ĐỊCH GẦN: OFF"
+nearClusterBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+nearClusterBtn.Font = Enum.Font.GothamBold
+nearClusterBtn.TextSize = 10
+nearClusterBtn.ZIndex = 11
+nearClusterBtn.Parent = mainFrame
+
+local maxScanBtn = Instance.new("TextButton")
+maxScanBtn.Size = UDim2.new(0.9, 0, 0, 23)
+maxScanBtn.Position = UDim2.new(0.05, 0, 0.209, 0)
+maxScanBtn.BackgroundColor3 = Color3.fromRGB(205, 35, 65)
+maxScanBtn.Text = "QUÉT TỐI ĐA: OFF"
+maxScanBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+maxScanBtn.Font = Enum.Font.GothamBold
+maxScanBtn.TextSize = 10
+maxScanBtn.ZIndex = 11
+maxScanBtn.Parent = mainFrame
+
+local fleeBtn = Instance.new("TextButton")
+fleeBtn.Size = UDim2.new(0.9, 0, 0, 23)
+fleeBtn.Position = UDim2.new(0.05, 0, 0.276, 0)
+fleeBtn.BackgroundColor3 = Color3.fromRGB(45, 85, 145)
+fleeBtn.Text = "AUTO CHẠY TRỐN: OFF"
+fleeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+fleeBtn.Font = Enum.Font.GothamBold
+fleeBtn.TextSize = 10
+fleeBtn.ZIndex = 11
+fleeBtn.Parent = mainFrame
+
+local lockTargetBtn = Instance.new("TextButton")
+lockTargetBtn.Size = UDim2.new(0.435, 0, 0, 23)
+lockTargetBtn.Position = UDim2.new(0.05, 0, 0.343, 0)
+lockTargetBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 95)
+lockTargetBtn.Text = "KHÓA MỤC TIÊU"
+lockTargetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+lockTargetBtn.Font = Enum.Font.GothamBold
+lockTargetBtn.TextSize = 9
+lockTargetBtn.ZIndex = 11
+lockTargetBtn.Parent = mainFrame
+
+local releaseTargetBtn = Instance.new("TextButton")
+releaseTargetBtn.Size = UDim2.new(0.435, 0, 0, 23)
+releaseTargetBtn.Position = UDim2.new(0.515, 0, 0.343, 0)
+releaseTargetBtn.BackgroundColor3 = Color3.fromRGB(85, 85, 85)
+releaseTargetBtn.Text = "THẢ MỤC TIÊU"
+releaseTargetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+releaseTargetBtn.Font = Enum.Font.GothamBold
+releaseTargetBtn.TextSize = 9
+releaseTargetBtn.ZIndex = 11
+releaseTargetBtn.Parent = mainFrame
+
+local fourBranchTreeBtn = Instance.new("TextButton")
+fourBranchTreeBtn.Size = UDim2.new(0.9, 0, 0, 23)
+fourBranchTreeBtn.Position = UDim2.new(0.05, 0, 0.41, 0)
+fourBranchTreeBtn.BackgroundColor3 = Color3.fromRGB(130, 55, 165)
+fourBranchTreeBtn.Text = "CÂY BỐN NHÁNH: OFF"
+fourBranchTreeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+fourBranchTreeBtn.Font = Enum.Font.GothamBold
+fourBranchTreeBtn.TextSize = 10
+fourBranchTreeBtn.ZIndex = 11
+fourBranchTreeBtn.Parent = mainFrame
+
+local singleBranchBtn = Instance.new("TextButton")
+singleBranchBtn.Size = UDim2.new(0.9, 0, 0, 23)
+singleBranchBtn.Position = UDim2.new(0.05, 0, 0.477, 0)
+singleBranchBtn.BackgroundColor3 = Color3.fromRGB(35, 135, 95)
+singleBranchBtn.Text = "CÂY MỘT NHÁNH (AUTO LÊN): OFF"
+singleBranchBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+singleBranchBtn.Font = Enum.Font.GothamBold
+singleBranchBtn.TextSize = 10
+singleBranchBtn.ZIndex = 11
+singleBranchBtn.Parent = mainFrame
+
+local mimicBtn = Instance.new("TextButton")
+mimicBtn.Size = UDim2.new(0.9, 0, 0, 23)
+mimicBtn.Position = UDim2.new(0.05, 0, 0.544, 0)
+mimicBtn.BackgroundColor3 = Color3.fromRGB(155, 95, 20)
+mimicBtn.Text = "SAO CHÉP BƯỚC ĐI [A]: OFF"
+mimicBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+mimicBtn.Font = Enum.Font.GothamBold
+mimicBtn.TextSize = 10
+mimicBtn.ZIndex = 11
+mimicBtn.Parent = mainFrame
+
+local mapAutoBtn = Instance.new("TextButton")
+mapAutoBtn.Size = UDim2.new(0.9, 0, 0, 22)
+mapAutoBtn.Position = UDim2.new(0.05, 0, 0.611, 0)
+mapAutoBtn.BackgroundColor3 = Color3.fromRGB(125, 45, 45)
+mapAutoBtn.Text = "TỰ NHẬN DIỆN MAP: ON"
+mapAutoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+mapAutoBtn.Font = Enum.Font.GothamBold
+mapAutoBtn.TextSize = 10
+mapAutoBtn.ZIndex = 11
+mapAutoBtn.Parent = mainFrame
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(0.9, 0, 0, 52)
+statusLabel.Position = UDim2.new(0.05, 0, 0.685, 0)
+statusLabel.BackgroundColor3 = Color3.fromRGB(34, 34, 34)
+statusLabel.Text = restoredConfig and "Đã khôi phục cấu hình | Sẵn sàng Baboon X" or "Sẵn sàng (Full Gộp Baboon X | Quét 3D 2 lần)"
+statusLabel.TextColor3 = Color3.fromRGB(225, 225, 225)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 10
+statusLabel.TextWrapped = true
+statusLabel.ZIndex = 11
+statusLabel.Parent = mainFrame
+
+local function getMapLabelVi()
+	if currentMapType == "WATER" then return "NƯỚC"
+	elseif currentMapType == "FOREST" then return "RỪNG CÂY"
+	elseif currentMapType == "BRIDGE" then return "CẦU & NHÀ"
+	elseif currentMapType == "SAHARA" then return "SAHARA"
+	elseif currentMapType == "PARKOUR" then return "PARKOUR"
+	else return "PHẲNG"
+	end
+end
+
+local function countAliveTrails()
+	local c = 0
+	for _, _ in pairs(aliveTrails) do
+		c += 1
+	end
+	return c
+end
+
+local function refreshButtonsUI()
+	mapAutoBtn.Text = autoMapDetect and "TỰ NHẬN DIỆN MAP: ON" or "TỰ NHẬN DIỆN MAP: OFF"
+	mapAutoBtn.BackgroundColor3 = autoMapDetect and Color3.fromRGB(125, 45, 45) or Color3.fromRGB(65, 65, 65)
+
+	maxScanBtn.Text = maxScanMode and "QUÉT TỐI ĐA: ON (MÊ CUNG)" or "QUÉT TỐI ĐA: OFF"
+	maxScanBtn.BackgroundColor3 = maxScanMode and Color3.fromRGB(255, 55, 35) or Color3.fromRGB(205, 35, 65)
+
+	if manualLockEnabled and manualLockedPlr then
+		lockTargetBtn.Text = "ĐÃ KHÓA: " .. string.sub(manualLockedPlr.Name, 1, 9)
+		lockTargetBtn.BackgroundColor3 = Color3.fromRGB(220, 45, 115)
+	else
+		lockTargetBtn.Text = "KHÓA MỤC TIÊU"
+		lockTargetBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 95)
+	end
+
+	local aliveCount = countAliveTrails()
+	if mimicPlaybackActive then
+		local pName = activeMimicPlr and string.sub(activeMimicPlr.Name, 1, 8) or "ALIVE"
+		mimicBtn.Text = string.format("SAO CHÉP [%s] [A]: ON", pName)
+		mimicBtn.BackgroundColor3 = Color3.fromRGB(210, 120, 25)
+	else
+		mimicBtn.Text = string.format("SAO CHÉP BƯỚC ĐI [A]: OFF (%d sống)", aliveCount)
+		mimicBtn.BackgroundColor3 = Color3.fromRGB(155, 95, 20)
+	end
+
+	chaseBtn.Text = (botMode == "CHASE") and "AUTO RƯỢT & BẮT: ON" or "AUTO RƯỢT & BẮT: OFF"
+	chaseBtn.BackgroundColor3 = (botMode == "CHASE") and Color3.fromRGB(180, 35, 35) or Color3.fromRGB(50, 125, 70)
+
+	nearClusterBtn.Text = (botMode == "NEAR_CLUSTER") and "KẺ ĐỊCH GẦN: ON" or "KẺ ĐỊCH GẦN: OFF"
+	nearClusterBtn.BackgroundColor3 = (botMode == "NEAR_CLUSTER") and Color3.fromRGB(235, 115, 20) or Color3.fromRGB(185, 75, 25)
+
+	fleeBtn.Text = (botMode == "FLEE") and "AUTO CHẠY TRỐN: ON" or "AUTO CHẠY TRỐN: OFF"
+	fleeBtn.BackgroundColor3 = (botMode == "FLEE") and Color3.fromRGB(35, 130, 175) or Color3.fromRGB(45, 85, 145)
+
+	fourBranchTreeBtn.Text = (botMode == "FOUR_BRANCH_TREE") and "CÂY BỐN NHÁNH: ON" or "CÂY BỐN NHÁNH: OFF"
+	fourBranchTreeBtn.BackgroundColor3 = (botMode == "FOUR_BRANCH_TREE") and Color3.fromRGB(175, 45, 195) or Color3.fromRGB(130, 55, 165)
+
+	singleBranchBtn.Text = (botMode == "SINGLE_BRANCH_CLIMB") and "CÂY MỘT NHÁNH (AUTO LÊN): ON" or "CÂY MỘT NHÁNH (AUTO LÊN): OFF"
+	singleBranchBtn.BackgroundColor3 = (botMode == "SINGLE_BRANCH_CLIMB") and Color3.fromRGB(25, 185, 115) or Color3.fromRGB(35, 135, 95)
+
+	local scanTag = maxScanMode and " | QUÉT MAX" or ""
+	local lockTag = (manualLockEnabled and manualLockedPlr) and (" | Khóa: " .. manualLockedPlr.Name) or ""
+	if mimicPlaybackActive then
+		statusLabel.Text = string.format("SAO CHÉP (%d/%d) | Map: %s%s%s", mimicIndex, #mimicTrail, getMapLabelVi(), scanTag, lockTag)
+	elseif botMode == "CHASE" then
+		statusLabel.Text = string.format("RƯỢT & BẮT | Map: %s%s%s", getMapLabelVi(), scanTag, lockTag)
+	elseif botMode == "NEAR_CLUSTER" then
+		statusLabel.Text = string.format("KẺ ĐỊCH GẦN CHỤM | Map: %s%s%s", getMapLabelVi(), scanTag, lockTag)
+	elseif botMode == "FLEE" then
+		statusLabel.Text = string.format("CHẠY TRỐN | Map: %s%s%s", getMapLabelVi(), scanTag, lockTag)
+	elseif botMode == "FOUR_BRANCH_TREE" then
+		statusLabel.Text = string.format("CÂY 4 NHÁNH (%d/4) | Map: %s%s%s", branchIndex, getMapLabelVi(), scanTag, lockTag)
+	elseif botMode == "SINGLE_BRANCH_CLIMB" then
+		statusLabel.Text = string.format("CÂY 1 NHÁNH AUTO LÊN | Map: %s%s%s", getMapLabelVi(), scanTag, lockTag)
+	else
+		statusLabel.Text = string.format("TẮT (Tốc ~30) | Map: %s%s%s", getMapLabelVi(), scanTag, lockTag)
+	end
+end
+
+local function selectBestMimicFromAlive()
+	local myChar = LocalPlayer.Character
+	local myRoot = getRoot(myChar)
+	local myPos = myRoot and myRoot.Position or Vector3.zero
+
+	local preferredList = {manualLockedPlr, lockedTargetPlr}
+	for _, cand in ipairs(preferredList) do
+		if cand and roleCache[cand] ~= "CAUGHT" and aliveTrails[cand] and #aliveTrails[cand].points > 0 then
+			return cand, aliveTrails[cand].points
+		end
+	end
+
+	local bestPlr = nil
+	local bestPts = nil
+	local bestDist = math.huge
+	for plr, entry in pairs(aliveTrails) do
+		if roleCache[plr] ~= "CAUGHT" and entry and #entry.points > 0 then
+			local ok, pRoot = isValidAlivePlayer(plr)
+			if ok and pRoot then
+				local d = (pRoot.Position - myPos).Magnitude
+				if d < bestDist then
+					bestDist = d
+					bestPlr = plr
+					bestPts = entry.points
+				end
+			end
+		end
+	end
+
+	return bestPlr, bestPts
+end
+
+local function toggleMimicPlayback()
+	if mimicPlaybackActive then
+		clearActiveMimic()
+		refreshButtonsUI()
+		return
+	end
+
+	local chosenPlr, chosenPts = selectBestMimicFromAlive()
+	if chosenPlr and chosenPts and #chosenPts > 0 then
+		askCopyFrame.Visible = false
+		if botMode == "OFF" then
+			botMode = "CHASE"
+		end
+		mimicPlaybackActive = true
+		activeMimicPlr = chosenPlr
+		mimicTrail = {}
+		for _, pt in ipairs(chosenPts) do
+			table.insert(mimicTrail, pt)
+		end
+		mimicIndex = 1
+		refreshButtonsUI()
+	else
+		statusLabel.Text = string.format("Chưa có bước ghi của người còn sống! | Map: %s", getMapLabelVi())
+	end
+end
+
+askYesBtn.MouseButton1Click:Connect(function()
+	askCopyFrame.Visible = false
+	if not mimicPlaybackActive then
+		toggleMimicPlayback()
+	end
+end)
+
+askNoBtn.MouseButton1Click:Connect(function()
+	askCopyFrame.Visible = false
+	targetJumpCounter = 0
+end)
+
+maxScanBtn.MouseButton1Click:Connect(function()
+	maxScanMode = not maxScanMode
+	lastObstacleCheck = 0
+	lastPathCompute = 0
+	lockedFlankDir = nil
+	saveConfigData()
+	refreshButtonsUI()
+end)
+
+lockTargetBtn.MouseButton1Click:Connect(function()
+	local myRoot = getRoot(LocalPlayer.Character)
+	local candidate = lockedTargetPlr
+	if not candidate and myRoot then
+		refreshRoles(os.clock())
+		local bestD = math.huge
+		for plr, _ in pairs(roleCache) do
+			local ok, r = isValidAlivePlayer(plr)
+			if ok and r then
+				local d = (r.Position - myRoot.Position).Magnitude
+				if d < bestD then
+					bestD = d
+					candidate = plr
+				end
+			end
+		end
+	end
+
+	if candidate and roleCache[candidate] ~= "CAUGHT" then
+		manualLockedPlr = candidate
+		lockedTargetPlr = candidate
+		manualLockEnabled = true
+		if botMode == "OFF" then
+			botMode = "CHASE"
+		end
+		refreshButtonsUI()
+	end
+end)
+
+releaseTargetBtn.MouseButton1Click:Connect(function()
+	manualLockedPlr = nil
+	manualLockEnabled = false
+	lockedTargetPlr = nil
+	targetLockUntil = 0
+	refreshButtonsUI()
+end)
+
+chaseBtn.MouseButton1Click:Connect(function()
+	clearActiveMimic()
+	resetMotionState(manualLockEnabled, false)
+	botMode = (botMode == "CHASE") and "OFF" or "CHASE"
+	refreshButtonsUI()
+end)
+
+nearClusterBtn.MouseButton1Click:Connect(function()
+	clearActiveMimic()
+	resetMotionState(manualLockEnabled, false)
+	botMode = (botMode == "NEAR_CLUSTER") and "OFF" or "NEAR_CLUSTER"
+	refreshButtonsUI()
+end)
+
+fleeBtn.MouseButton1Click:Connect(function()
+	clearActiveMimic()
+	resetMotionState(false, false)
+	botMode = (botMode == "FLEE") and "OFF" or "FLEE"
+	refreshButtonsUI()
+end)
+
+fourBranchTreeBtn.MouseButton1Click:Connect(function()
+	clearActiveMimic()
+	resetMotionState(manualLockEnabled, false)
+	botMode = (botMode == "FOUR_BRANCH_TREE") and "OFF" or "FOUR_BRANCH_TREE"
+	refreshButtonsUI()
+end)
+
+singleBranchBtn.MouseButton1Click:Connect(function()
+	clearActiveMimic()
+	resetMotionState(manualLockEnabled, false)
+	botMode = (botMode == "SINGLE_BRANCH_CLIMB") and "OFF" or "SINGLE_BRANCH_CLIMB"
+	refreshButtonsUI()
+end)
+
+mimicBtn.MouseButton1Click:Connect(function()
+	toggleMimicPlayback()
+end)
+
+mapAutoBtn.MouseButton1Click:Connect(function()
+	autoMapDetect = not autoMapDetect
+	lastMapScan = 0
+	saveConfigData()
+	refreshButtonsUI()
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == Enum.KeyCode.A then
+		toggleMimicPlayback()
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	local myChar = LocalPlayer.Character
+	local myRoot = getRoot(myChar)
+	local myHum = getHumanoid(myChar)
+	if not myChar or not myRoot or not myHum or myHum.Health <= 0 then return end
+
+	stabilizeCharacter(myChar, myRoot, myHum)
+	local prevMap = currentMapType
+	detectCurrentMap(myChar, myRoot, myHum, now)
+	if prevMap ~= currentMapType then
+		refreshButtonsUI()
+	end
+
+	recordAllAliveSteps(now)
+
+	local scanEvt, scanTag, scanPts = updateTwoPass3DScanStatus(myChar, myRoot)
+	local rescueGoal = handleHazardOrFallRecovery(myChar, myRoot, myHum, myRoot.CFrame.LookVector, now)
+
+	local targetRoot = findTargetRoot(myRoot, now)
+	local targetHum = targetRoot and getHumanoid(targetRoot.Parent) or nil
+	local targetSpeedHint = (targetHum and targetHum.WalkSpeed > 0) and targetHum.WalkSpeed or nil
+
+	-- Dem so buoc nhay cua muc tieu; neu nhay qua 6 buoc (> 6) thi hien hoi "Can sao chep khong?"
+	if targetRoot and lockedTargetPlr then
+		if lastTrackedTargetPlr ~= lockedTargetPlr then
+			lastTrackedTargetPlr = lockedTargetPlr
+			lastTrackedTargetPos = targetRoot.Position
+			lastTrackedTargetVel = targetRoot.AssemblyLinearVelocity
+			lastTrackedTargetState = targetHum and targetHum:GetState() or nil
+			targetJumpCounter = 0
+			jumpWindowStart = 0
+		else
+			local tState = targetHum and targetHum:GetState() or nil
+			local tVel = targetRoot.AssemblyLinearVelocity
+			local jumpedNow = false
+			if tState == Enum.HumanoidStateType.Jumping and lastTrackedTargetState ~= Enum.HumanoidStateType.Jumping then
+				jumpedNow = true
+			elseif math.abs(tVel.Y - lastTrackedTargetVel.Y) > 13.5 and tVel.Y > 7.5 then
+				jumpedNow = true
+			end
+			lastTrackedTargetState = tState
+			lastTrackedTargetVel = tVel
+			lastTrackedTargetPos = targetRoot.Position
+
+			if jumpedNow then
+				if jumpWindowStart == 0 or (now - jumpWindowStart) > 8.0 then
+					jumpWindowStart = now
+					targetJumpCounter = 1
+				else
+					targetJumpCounter += 1
+				end
+
+				if targetJumpCounter > JUMP_ASK_THRESHOLD and not mimicPlaybackActive and not askCopyFrame.Visible and botMode ~= "OFF" then
+					askCopyLabel.Text = string.format("Nhảy quá 6 bước (%d)! Cần sao chép không?", targetJumpCounter)
+					askCopyFrame.Visible = true
+				end
+			end
+		end
+	end
+
+	if mimicPlaybackActive then
+		local tDist = targetRoot and (myRoot.Position - targetRoot.Position).Magnitude or FAR_DISTANCE_THRESHOLD
+		applyOrganicSpeed(myHum, math.max(tDist, FAR_DISTANCE_THRESHOLD), now, targetSpeedHint)
+		if rescueGoal then
+			myHum:MoveTo(rescueGoal)
+			statusLabel.Text = string.format("[%s] Đáp khung an toàn | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+			return
+		end
+		local stillReplaying = runMimicStepReplay(myChar, myRoot, myHum, now)
+		if stillReplaying then
+			statusLabel.Text = string.format("[%s] Sao chép %d/%d | Tốc %.2f", getMapLabelVi(), mimicIndex, #mimicTrail, myHum.WalkSpeed)
+		else
+			refreshButtonsUI()
+		end
+		return
+	end
+
+	if botMode == "OFF" then
+		applyIdleSpeed30(myHum, now)
+		if rescueGoal then
+			myHum:MoveTo(rescueGoal)
+		end
+		return
+	end
+
+	if botMode == "FLEE" then
+		local threatRoot, threatDist = findNearestThreatRoot(myRoot, now)
+		if not threatRoot or not threatRoot.Parent then
+			applyIdleSpeed30(myHum, now)
+			statusLabel.Text = string.format("CHẠY TRỐN | Map %s: chờ địch", getMapLabelVi())
+			return
+		end
+
+		applyOrganicSpeed(myHum, threatDist, now, nil)
+		local escapeGoal = getSmartEscapeGoal(myChar, myRoot, myHum, threatRoot, threatDist, now)
+		local finalEscape = rescueGoal or escapeGoal
+		local flankDir, hitNet = evaluateParkourAndWall(myChar, myRoot, myHum, finalEscape, now)
+
+		if hitNet then
+			forceCharacterJump(myRoot, myHum, now, 0.36)
+		end
+
+		if rescueGoal then
+			myHum:MoveTo(rescueGoal)
+			statusLabel.Text = string.format("[%s] Né lava đáp khung | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+			return
+		end
+
+		if flankDir then
+			local flankGoal = myRoot.Position + (flankDir * 8.5)
+			runActiveParkourJump(myChar, myRoot, myHum, flankDir, now)
+			myHum:MoveTo(flankGoal)
+			statusLabel.Text = string.format("[%s] Bắt cua thoát | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+			return
+		end
+
+		runActiveParkourJump(myChar, myRoot, myHum, finalEscape - myRoot.Position, now)
+		myHum:MoveTo(finalEscape)
+		statusLabel.Text = string.format("[%s] Thoát (%.0f) | Tốc %.2f", getMapLabelVi(), threatDist, myHum.WalkSpeed)
+		return
+	end
+
+	if not targetRoot or not targetRoot.Parent then
+		applyIdleSpeed30(myHum, now)
+		statusLabel.Text = string.format("Chờ mục tiêu | Map %s | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+		return
+	end
+
+	local targetPos = targetRoot.Position
+	local dist = (myRoot.Position - targetPos).Magnitude
+	applyOrganicSpeed(myHum, dist, now, targetSpeedHint)
+
+	if scanEvt == "JUST_SCANNED" then
+		statusLabel.Text = string.format("Đã quét 3D %s (%d điểm)", scanTag, scanPts)
+	elseif scanEvt == "NEXT_MAP_REMIND" then
+		statusLabel.Text = "Đã sang map sau (quét đủ 2 lần) -> nên tắt/chuyển map!"
+	end
+
+	if rescueGoal then
+		myHum:MoveTo(rescueGoal)
+		statusLabel.Text = string.format("[%s] Đáp khung tránh rơi | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+		return
+	end
+
+	if botMode == "SINGLE_BRANCH_CLIMB" then
+		local climbGoal = getSingleBranchClimbGoal(myChar, myRoot, myHum, targetPos, now)
+		local flankDir, hitNet = evaluateParkourAndWall(myChar, myRoot, myHum, climbGoal, now)
+		if hitNet then
+			forceCharacterJump(myRoot, myHum, now, 0.36)
+		end
+		local finalClimbGoal = flankDir and (myRoot.Position + (flankDir * 7.5)) or climbGoal
+		runActiveParkourJump(myChar, myRoot, myHum, finalClimbGoal - myRoot.Position, now)
+		myHum:MoveTo(finalClimbGoal)
+		statusLabel.Text = string.format("[%s] Cây 1 nhánh LÊN | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+		return
+	end
+
+	if botMode == "FOUR_BRANCH_TREE" then
+		local treeCutGoal = getFourBranchTreeCutGoal(myChar, myRoot, myHum, targetRoot, now)
+		local flankDir, hitNet = evaluateParkourAndWall(myChar, myRoot, myHum, treeCutGoal, now)
+		if hitNet and dist > 7.5 then
+			forceCharacterJump(myRoot, myHum, now, 0.40)
+		end
+		local finalGoal = (dist > 8.5 and flankDir) and (myRoot.Position + (flankDir * 8.0)) or treeCutGoal
+		if dist > 7.5 then
+			runActiveParkourJump(myChar, myRoot, myHum, finalGoal - myRoot.Position, now)
+		end
+		myHum:MoveTo(finalGoal)
+		statusLabel.Text = string.format("[%s] Cây 4 nhánh %d/4 | Tốc %.2f", getMapLabelVi(), branchIndex, myHum.WalkSpeed)
+		return
+	end
+
+	local blockedByWall = isBlockedByMazeWall(myChar, myRoot.Position, targetPos)
+	if not blockedByWall then
+		local highGroundGoal = getHighGroundApproachGoal(myChar, myRoot, myHum, targetPos, now)
+		if highGroundGoal then
+			runActiveParkourJump(myChar, myRoot, myHum, highGroundGoal - myRoot.Position, now)
+			myHum:MoveTo(highGroundGoal)
+			statusLabel.Text = string.format("[%s] Địch trên cao -> Leo lên | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+			return
+		end
+	end
+
+	local flankDir, hitNet = evaluateParkourAndWall(myChar, myRoot, myHum, targetPos, now)
+
+	if dist <= 6.8 and not blockedByWall then
+		waypoints = {}
+		lockedFlankDir = nil
+		branchAnchorPos = nil
+		local closeGoal = getAggressiveChasePoint(myRoot, targetRoot, dist)
+		myHum:MoveTo(closeGoal)
+		statusLabel.Text = string.format("[%s] Áp sát | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+		return
+	end
+
+	if hitNet then
+		forceCharacterJump(myRoot, myHum, now, 0.36)
+	end
+
+	if flankDir then
+		local flankGoal = myRoot.Position + (flankDir * 8.5)
+		runActiveParkourJump(myChar, myRoot, myHum, flankDir, now)
+		myHum:MoveTo(flankGoal)
+		statusLabel.Text = string.format("[%s] Vòng tường/cua | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+		return
+	end
+
+	local gridAssist = pick3DGridAssistGoal(myRoot, targetPos, now)
+	computePathIfNeeded(myRoot, gridAssist or targetPos, now)
+
+	if #waypoints >= 2 and currentWpIndex <= #waypoints then
+		local wp = waypoints[currentWpIndex]
+		if wp.Action == Enum.PathWaypointAction.Jump and not blockedByWall then
+			forceCharacterJump(myRoot, myHum, now, 0.38)
+		end
+		runActiveParkourJump(myChar, myRoot, myHum, wp.Position - myRoot.Position, now)
+		myHum:MoveTo(wp.Position)
+		statusLabel.Text = string.format("[%s] Đuổi | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+
+		if (myRoot.Position - wp.Position).Magnitude <= 6.5 then
+			currentWpIndex += 1
+		end
+		return
+	end
+
+	local moveTarget = gridAssist or targetPos
+	runActiveParkourJump(myChar, myRoot, myHum, moveTarget - myRoot.Position, now)
+	myHum:MoveTo(moveTarget)
+	if scanEvt ~= "JUST_SCANNED" and scanEvt ~= "NEXT_MAP_REMIND" then
+		statusLabel.Text = string.format("[%s] Bám | Tốc %.2f", getMapLabelVi(), myHum.WalkSpeed)
+	end
+end)
